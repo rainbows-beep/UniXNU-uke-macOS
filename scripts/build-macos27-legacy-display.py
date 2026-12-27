@@ -533,7 +533,17 @@ if hid_abi_path.is_file():
         dst_dir.mkdir(parents=True, exist_ok=True)
         for hdr in sorted(src_sub.glob('*.h')):
             target_hdr = dst_dir / hdr.name
-            if not target_hdr.exists():
+            if hdr.name == 'IOHIDDescriptorParser.h' and dst_sub == 'IOKit/hidsystem':
+                # XNU already supplies the kernel types. Keep the SDK include for user space.
+                # Replace only the staged entry, which can be a symlink into IOHIDFamily.
+                staged = hdr.read_text().replace(
+                    '#if __has_include(<MacTypes.h>)',
+                    '#if !defined(KERNEL) && __has_include(<MacTypes.h>)', 1)
+                import tempfile
+                with tempfile.NamedTemporaryFile('w', dir=dst_dir, delete=False) as tmp:
+                    tmp.write(staged)
+                os.replace(tmp.name, target_hdr)
+            elif not target_hdr.exists():
                 target_hdr.symlink_to(hdr)
     if not (Path(macsdk) / 'System/Library/Frameworks/Kernel.framework/Headers/IOKit/graphics/IOGraphicsTypes.h').is_file():
         gfx_dir = hid_inc / 'IOKit/graphics'
