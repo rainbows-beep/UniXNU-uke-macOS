@@ -107,6 +107,14 @@ jobs:
         with:
           path: UniXNU-uke
 
+      - name: Check out the pinned AdrenoMetal headers beside Adreno740
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/AdrenoMetal
+          ref: a4f768f65f08cd7c1b1e33588a1d600774641049
+          path: UniXNU-uke/drivers/AdrenoMetal
+          persist-credentials: false
+
       - name: Check out UniXNU
         uses: actions/checkout@v4
         with:
@@ -618,12 +626,3 @@ jobs:
             ls -l artifacts/xnu-prelink | head -5
           fi
           ls -lR artifacts | head -60
-
-      - name: Upload artifacts (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: uke-kernel-min
-          path: artifacts/
-          if-no-files-found: warn
-          retention-days: 14
