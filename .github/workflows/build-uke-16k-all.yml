@@ -38,24 +38,46 @@ on:
           - 'true'
           - 'false'
       macos_runner:
-        description: 'GitHub macOS runner label (macos-26-intel avoids arm64 queue saturation)'
+        description: 'GitHub macOS runner label (macos-15-intel has prebuilt Homebrew bottles & no arm64 queue)'
         required: false
-        default: 'macos-26-intel'
+        default: 'macos-15-intel'
         type: choice
         options:
-          - macos-26-intel
           - macos-15-intel
+          - macos-26-intel
           - macos-15
           - macos-26
           - macos-latest
+      run_kernel:
+        description: 'Build 16K XNU kernel (kernel.macho)'
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      run_addon:
+        description: 'Build NativeMetal V2 gpuaddon & v2 owner-trust.bundle'
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+      run_dataseed:
+        description: 'Build 192 GiB APFS data.dbr'
+        required: false
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
       run_uefi:
-        description: 'Also rebuild SILICIUM_UEFI.fd (false skips if already downloaded)'
+        description: 'Build SILICIUM_UEFI.fd'
         required: false
         default: 'false'
         type: choice
-        options:
-          - 'false'
-          - 'true'
+        options: ['false', 'true']
+      run_tools:
+        description: 'Build arm64e postinstall tools'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
 
 permissions:
   contents: read
@@ -68,6 +90,7 @@ env:
 
 jobs:
   prepare-firmware:
+    if: inputs.run_kernel != 'false'
     uses: ./.github/workflows/fetch-xiaomi-firmware.yml
     with:
       rom: cn
@@ -76,8 +99,9 @@ jobs:
       cache_key: os4050-v1
 
   build-kernel-16k:
+    if: inputs.run_kernel != 'false'
     needs: prepare-firmware
-    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 180
     steps:
       - name: Check out device repository
@@ -242,7 +266,8 @@ jobs:
           retention-days: 14
 
   build-nativemetal-v2-addon:
-    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    if: inputs.run_addon != 'false'
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 90
     steps:
       - name: Check out device repository
@@ -425,7 +450,8 @@ jobs:
           retention-days: 14
 
   build-data-seed-192g:
-    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    if: inputs.run_dataseed != 'false'
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - name: Check out device repository
@@ -607,7 +633,8 @@ jobs:
           retention-days: 14
 
   build-postinstall-tools:
-    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    if: inputs.run_tools == 'true'
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 20
     steps:
       - name: Check out device repository
