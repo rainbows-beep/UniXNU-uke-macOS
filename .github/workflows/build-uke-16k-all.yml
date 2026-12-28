@@ -1,0 +1,628 @@
+name: build-uke-16k-all
+
+# One-click cloud build for Xiaomi Pad 7 (uke, 8+256GB, HyperOS OS4.0.5.0.XOZCNXM)
+# running native 16 KiB macOS 27.3 (26C5035r) based on TongHuaQWQ/UniXNU-uke-macOS.
+#
+# Produces all cloud-buildable artifacts in parallel:
+#   1. uke-kernel-16k          : 16K prelinked kernel.macho + root-policies.bin
+#   2. uke-gpuaddon-and-trust  : NativeAdrenoMetalV2 gpuaddon (NGPUADD2) + owner-trust.bundle (v2)
+#   3. uke-data-seed-192g      : 192 GiB APFS Data seed (data.dbr, skip-setup + local admin uke)
+#   4. uke-uefi-16k            : 16K 32 MiB DarwinBoot + HyperOS 4.0.5.0 PlatformPeiLibNull SILICIUM_UEFI.fd
+#   5. uke-postinstall-tools   : arm64e uke-rotationsync, uke-sep-tool, uke-vmm + LaunchDaemons
+#
+# After all jobs succeed, download the 5 artifacts into E:\UniXNU-uke-macOS-16k\artifacts\
+# and run macos_build_final_images.sh in macOS to decrypt Apple IPSW (.dmg.aea), generate
+# userdata-root.img (~16.4 GiB), and pack boot-uke-16k.img + vendor_boot-uke-16k.img.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: 'Xiaomi Pad 7 Recovery ROM CDN URL (default: CN OS4.0.5.0.XOZCNXM)'
+        required: false
+        default: 'https://cdnorg.d.miui.com/OS4.0.5.0.XOZCNXM/uke-ota_full-OS4.0.5.0.XOZCNXM-user-17.0-47f71185a5.zip'
+      data_gib:
+        description: 'APFS Data container size in GiB (192 recommended for 256GB; max 205)'
+        required: false
+        default: '192'
+      default_user:
+        description: 'Default macOS admin NAME:PASSWORD for first boot without USB keyboard'
+        required: false
+        default: 'uke:uke'
+      auto_login:
+        description: 'Enable auto-login on first boot (true recommended if no wired USB keyboard)'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  FW_CACHE_KEY: os4050-v1
+
+jobs:
+  prepare-firmware:
+    uses: ./.github/workflows/fetch-xiaomi-firmware.yml
+    with:
+      rom: cn
+      rom_url: ${{ inputs.rom_url || 'https://cdnorg.d.miui.com/OS4.0.5.0.XOZCNXM/uke-ota_full-OS4.0.5.0.XOZCNXM-user-17.0-47f71185a5.zip' }}
+      checkout_path: UniXNU-uke
+      cache_key: os4050-v1
+
+  build-kernel-16k:
+    needs: prepare-firmware
+    runs-on: macos-latest
+    timeout-minutes: 180
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out TongHuaQWQ/UniXNU (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check core contract and patch copies
+        working-directory: UniXNU-uke
+        run: |
+          python3 scripts/check-core-contract.py --core ../UniXNU
+          python3 scripts/check-patch-copies.py
+
+      - name: Check out SM7675 SoC layer (feeds.toml pin)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Restore HyperOS 4.0.5.0 firmware cache
+        uses: actions/cache/restore@v4
+        with:
+          path: UniXNU-uke/.cache/firmware
+          key: uke-xiaomi-firmware-UniXNU-uke-${{ env.FW_CACHE_KEY }}
+          restore-keys: uke-xiaomi-firmware-UniXNU-uke-
+
+      - name: Expose A732 GPU firmware to UniXNU core path
+        run: |
+          if [ -d UniXNU-uke/.cache/firmware/uke-gpu ]; then
+            mkdir -p UniXNU/.cache/firmware
+            rm -rf UniXNU/.cache/firmware/uke-gpu
+            cp -R UniXNU-uke/.cache/firmware/uke-gpu UniXNU/.cache/firmware/uke-gpu
+          fi
+
+      - name: Install host tools
+        run: |
+          for attempt in 1 2 3; do
+            if brew install cmake ninja unifdef llvm mtools dtc; then break; fi
+            brew update --quiet || true
+            sleep $((attempt * 10))
+          done
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+
+      - name: Tolerate newer clang warning names in archive recipes
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          targets = [
+              'UniXNU/scripts/build-arm-driver.py',
+              'UniXNU-uke/scripts/build-native-legacy-display.py',
+              'UniXNU-uke/scripts/build-macos27-legacy-display.py',
+              'UniXNU-uke/scripts/build-native-adreno-kits.py',
+              'UniXNU-uke/scripts/build-adreno740-accelerator.py',
+          ]
+          for name in targets:
+              p = pathlib.Path(name)
+              if not p.is_file():
+                  continue
+              s = p.read_text()
+              changed = False
+              if name == 'UniXNU/scripts/build-arm-driver.py' and 'kits/uke' not in s:
+                  a = "'-I', str(ROOT / 'kits/sheng')"
+                  if a in s:
+                      s = s.replace(a, "'-I', str(ROOT / 'kits/uke'), '-I', str(ROOT / 'kits/sheng')", 1)
+                      changed = True
+              if '-Wno-unknown-warning-option' not in s:
+                  a = "'-Wno-unused-parameter'"
+                  if a in s:
+                      s = s.replace(a, a + ", '-Wno-unknown-warning-option'", 1)
+                      changed = True
+              if changed:
+                  p.write_text(s)
+          PY
+
+      - name: Fetch Apple references, locked Linux drivers, and IPSW members
+        run: |
+          set -euo pipefail
+          (cd UniXNU && ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily -D ../UniXNU-uke)
+          (cd UniXNU-uke && [ -f drivers/Ath12kWifi/tools/fetch-sources.py ] && python3 drivers/Ath12kWifi/tools/fetch-sources.py || true)
+          (cd UniXNU-uke && [ -f drivers/QcomIris/tools/fetch-sources.py ] && python3 drivers/QcomIris/tools/fetch-sources.py || true)
+          (cd UniXNU && ./unixnu ipsw fetch -D ../UniXNU-uke)
+
+      - name: Pass 1 — bootstrap compile records and prelink candidate
+        working-directory: UniXNU
+        env:
+          MAKEFLAGS: -k
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig bootstrap_defconfig -D ../UniXNU-uke
+          ./unixnu build kernel --skip-prelink -D ../UniXNU-uke
+          BS=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "UKE_BS_DIR=$BS" >> "$GITHUB_ENV"
+          test -f "$BS/kernel/kernel.macho"
+
+      - name: Pass 2 — build & prelink native 16K macOS 27.3 kernel
+        working-directory: UniXNU
+        env:
+          MAKEFLAGS: -k
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke
+          ./unixnu tree -D ../UniXNU-uke
+          OUT=$(./unixnu status --json -D ../UniXNU-uke | python3 -c 'import json,sys;print(json.load(sys.stdin)["output"])')
+          echo "UKE_OUT_DIR=$OUT" >> "$GITHUB_ENV"
+          for dir in "$OUT/tree/build/xnu-prelink" "$OUT/tree/build/native-prelink"; do
+            mkdir -p "$dir"
+            for name in native-owner-mobile-graphics-candidate native-owner-ufs-cpu-desktop-v9-hid-init-candidate; do
+              cp "$UKE_BS_DIR/kernel/kernel.macho" "$dir/$name.macho"
+              cp "$UKE_BS_DIR/kernel/kernel.json"  "$dir/$name.json"
+            done
+          done
+          mkdir -p "$OUT/tree/build/xnu/checkpoints/native-4k-user-abi"
+          cp "$UKE_BS_DIR/kernel/kernel.macho" "$OUT/tree/build/xnu/checkpoints/native-4k-user-abi/kernel.macho"
+          ./unixnu build kernel -D ../UniXNU-uke
+          test -f "$OUT/kernel/kernel.macho"
+
+      - name: Collect kernel & root-policies artifacts
+        if: always()
+        run: |
+          mkdir -p artifacts-kernel
+          OUT="${UKE_OUT_DIR:-}"
+          if [ -n "$OUT" ] && [ -f "$OUT/kernel/kernel.macho" ]; then
+            cp "$OUT/kernel/kernel.macho" artifacts-kernel/
+            cp "$OUT/kernel/kernel.json" artifacts-kernel/ 2>/dev/null || true
+            cp "$OUT/kernel/kernel.map.json" artifacts-kernel/ 2>/dev/null || true
+            shasum -a 256 "$OUT/kernel/kernel.macho" | tee artifacts-kernel/kernel.macho.sha256
+          fi
+          if [ -n "$OUT" ] && [ -f "$OUT/tree/build/sheng-source-storage/root-policies.bin" ]; then
+            cp "$OUT/tree/build/sheng-source-storage/root-policies.bin" artifacts-kernel/
+          fi
+          if [ -n "$OUT" ] && [ -d "$OUT/logs" ]; then
+            cp -R "$OUT/logs" artifacts-kernel/logs
+          fi
+          ls -lh artifacts-kernel/
+
+      - name: Upload uke-kernel-16k artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-kernel-16k
+          path: artifacts-kernel/
+          retention-days: 14
+
+  build-nativemetal-v2-addon:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out TongHuaQWQ/UniXNU (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out SM7675 SoC layer (feeds.toml pin)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Check out NativeMetal and pinned Mesa
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/nm.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'NativeMetal')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          nm_url=$(sed -n 1p /tmp/nm.txt)
+          nm_sha=$(sed -n 2p /tmp/nm.txt)
+          git init -q NativeMetal
+          git -C NativeMetal remote add origin "$nm_url"
+          git -C NativeMetal fetch -q --depth 1 origin "$nm_sha" || git -C NativeMetal fetch -q origin
+          git -C NativeMetal checkout -q --detach "$nm_sha"
+
+          python3 - <<'PY' > /tmp/mesa.txt
+          import json
+          p = json.load(open('NativeMetal/manifests/mesa_pin.json'))
+          print(p['mesa_repository'])
+          print(p['mesa_commit'])
+          PY
+          m_url=$(sed -n 1p /tmp/mesa.txt)
+          m_sha=$(sed -n 2p /tmp/mesa.txt)
+          git init -q mesa
+          git -C mesa remote add origin "$m_url"
+          git -C mesa fetch -q --depth 1 origin "$m_sha"
+          git -C mesa checkout -q --detach "$m_sha"
+
+      - name: Install build dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if brew install llvm ninja bison flex glslang; then break; fi
+            brew update --quiet || true
+            sleep $((attempt * 10))
+          done
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          python3 -m venv .venv-nmv2
+          .venv-nmv2/bin/pip install --quiet --upgrade pip meson mako pyyaml packaging setuptools
+          echo "$PWD/.venv-nmv2/bin" >> "$GITHUB_PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rust-src
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup component add rust-src
+          fi
+
+      - name: Cache Cargo crates
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: uke-nmv2-cargo-${{ runner.arch }}-${{ hashFiles('NativeMetal/Cargo.lock') }}
+          restore-keys: uke-nmv2-cargo-${{ runner.arch }}-
+
+      - name: Build NativeAdrenoMetalV2.bundle and pack NGPUADD2 + v2 owner-trust.bundle
+        run: |
+          set -euo pipefail
+          python3 UniXNU-uke/scripts/build-nativemetal-v2.py \
+            --source NativeMetal \
+            --mesa mesa \
+            --mesa-build build-mesa \
+            --output out-nmv2
+
+          # Ensure strict 4 KiB CodeDirectory signing for UniXNU trust cache compatibility.
+          codesign --force --sign - --pagesize 4096 \
+            --identifier org.unixnu.NativeAdrenoMetalV2 \
+            out-nmv2/NativeAdrenoMetalV2.bundle/Contents/MacOS/NativeAdrenoMetalV2
+
+          # Fetch Apple's 3 trustcache components from the 26C5035r IPSW.
+          (cd UniXNU && ./unixnu ipsw fetch StaticTrustCache 'Cryptex1,SystemTrustCache' 'Cryptex1,AppTrustCache' -D ../UniXNU-uke)
+
+          # Pack NGPUADD2 addon (NativeAdrenoMetalV2 + both .publish markers + apfs_boot_util + absentd + .skipbuddy)
+          # and append every executable CDHash into a version-2 owner-trust.bundle.
+          python3 - <<'PY'
+          import importlib.util, json, plistlib, shutil, struct, subprocess, sys, tempfile
+          from pathlib import Path
+
+          unixnu = Path('UniXNU').resolve()
+          out_dir = Path('out-addon').resolve()
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          spec = importlib.util.spec_from_file_location('build_boot_runtime', unixnu / 'scripts/build-boot-runtime.py')
+          bbr = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bbr)
+
+          with tempfile.TemporaryDirectory(prefix='uke-addon-') as td:
+              work = Path(td)
+              empty = work / 'empty.bin'
+              empty.write_bytes(b'NGPUADD2' + struct.pack('<IIQ', 0, 0, 24))
+
+              gpu_dir = work / 'GPUBundles'
+              gpu_dir.mkdir()
+              shutil.copytree(Path('out-nmv2/NativeAdrenoMetalV2.bundle'), gpu_dir / 'NativeAdrenoMetalV2.bundle')
+              # Both publish markers required so WindowServer MetalPluginName + V2 binary both detect publish.
+              (gpu_dir / 'NativeAdrenoMetal.publish').write_bytes(b'1\n')
+              (gpu_dir / 'NativeAdrenoMetalV2.publish').write_bytes(b'1\n')
+
+              with_gpu = work / 'with-gpu.bin'
+              bbr.script('addon-add-dir.py', empty, with_gpu, 'GPUBundles', gpu_dir)
+
+              with_shims = bbr.build_boot_shims(work, with_gpu)
+
+              absent = work / 'absent'
+              bbr.script('absent-service/build.py', absent, 'macos27')
+              with_absent = work / 'with-absent.bin'
+              bbr.script('addon-add-dir.py', with_shims, with_absent, 'bin', absent / 'bin')
+
+              tmpl = work / 'user-template'
+              tmpl.mkdir()
+              (tmpl / '.skipbuddy').write_bytes(b'\n')
+
+              final_addon = out_dir / 'gpuaddon-macos27-v2.bin'
+              bbr.script('addon-add-dir.py', with_absent, final_addon,
+                         'Library/User Template/Non_localized', tmpl)
+
+              hashes = bbr.addon_hashes(final_addon, work / 'verify')
+              (out_dir / 'cdhashes.json').write_text(json.dumps({'cdhashes': hashes}, indent=2) + '\n')
+
+              ipsw_dir = unixnu / 'out/ipsw/26C5035r'
+              tc_static = ipsw_dir / '141-22233-021.dmg.aea.trustcache'
+              tc_sys    = ipsw_dir / '141-22145-021.dmg.aea.trustcache'
+              tc_app    = ipsw_dir / '141-22106-021.dmg.trustcache'
+              apple_bundle = work / 'apple-trust.bundle'
+              bbr.script('bundle-ipsw-trust.py', apple_bundle, tc_static, tc_sys, tc_app)
+
+              owner_trust = out_dir / 'owner-trust.bundle'
+              bbr.script('trust-append-module.py', apple_bundle, owner_trust, *hashes)
+              print('Built gpuaddon-macos27-v2.bin & owner-trust.bundle; CDHashes:', hashes)
+          PY
+          shasum -a 256 out-addon/gpuaddon-macos27-v2.bin out-addon/owner-trust.bundle | tee out-addon/SHA256SUMS.txt
+
+      - name: Upload uke-gpuaddon-and-trust artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-gpuaddon-and-trust
+          path: |
+            out-addon/gpuaddon-macos27-v2.bin
+            out-addon/owner-trust.bundle
+            out-addon/cdhashes.json
+            out-addon/SHA256SUMS.txt
+            out-nmv2/NativeAdrenoMetalV2.bundle
+            out-nmv2/NativeAdrenoMetalV2.sha256
+          retention-days: 14
+
+  build-data-seed-192g:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out TongHuaQWQ/UniXNU (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out SM7675 SoC layer
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Install ipsw & openssl
+        run: brew install openssl@3 blacktop/tap/ipsw
+
+      - name: Fetch OS DMG and generate 192 GiB APFS Data seed
+        working-directory: UniXNU
+        env:
+          DATA_GIB: ${{ inputs.data_gib || '192' }}
+          DEFAULT_USER: ${{ inputs.default_user || 'uke:uke' }}
+          AUTO_LOGIN: ${{ inputs.auto_login || 'true' }}
+        run: |
+          set -euo pipefail
+          ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt
+          OS=$(tail -1 /tmp/os-member.txt)
+          if [[ "$OS" == *.aea ]]; then
+            PLAIN=$(PYTHONPATH=scripts python3 -c 'import pathlib,sys; from unixnu.ipsw import decrypt_aea; print(decrypt_aea(pathlib.Path(sys.argv[1])))' "$OS" | tail -1)
+            rm -f "$OS"
+            OS="$PLAIN"
+          fi
+          curl -fsSL https://raw.githubusercontent.com/UniXNU/UniXNU/main/scripts/seed-data-grow.py -o scripts/seed-data-grow.py
+          mkdir -p build/macos-data-seed
+          extra=(--skip-setup --user "$DEFAULT_USER")
+          if [ "$AUTO_LOGIN" = "true" ]; then
+            extra+=(--auto-login)
+          fi
+          sudo python3 scripts/make-macos-data-seed.py "$OS" build/macos-data-seed/data.dbr \
+            --gib "$DATA_GIB" \
+            --volume-uuid BB2462E2-040E-4F82-9C69-CACB7A872551 \
+            "${extra[@]}"
+          ls -lh build/macos-data-seed/data.dbr
+          shasum -a 256 build/macos-data-seed/data.dbr | tee build/macos-data-seed/data.dbr.sha256
+
+      - name: Upload uke-data-seed-192g artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-data-seed-192g
+          path: |
+            UniXNU/build/macos-data-seed/data.dbr
+            UniXNU/build/macos-data-seed/data.dbr.sha256
+          retention-days: 14
+
+  build-uefi-16k:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out TongHuaQWQ/UniXNU (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out TongHuaQWQ/uefi-uke (uke)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/uefi-uke
+          ref: uke
+          path: uefi-uke
+
+      - name: Check out SM7675 SoC layer
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Apply 16K 32 MiB DarwinBoot patch & HyperOS 3/4 PlatformPeiLibNull fix
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1. DarwinBoot 32 MiB block alignment for native 16 KiB XNU
+          db = Path('UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c')
+          s = db.read_text()
+          if 'SIZE_2MB' in s:
+              db.write_text(s.replace('#define BLOCK_SIZE   SIZE_2MB', '#define BLOCK_SIZE   SIZE_32MB', 1))
+              print('Patched DarwinBoot.c -> BLOCK_SIZE SIZE_32MB')
+
+          # 2. uefi-uke HyperOS 3/4 XBL fix (TongHuaQWQ/uefi-uke#7)
+          dsc = Path('uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc')
+          ds = dsc.read_text()
+          ds = ds.replace('UKE_VENDOR_BUTTONS             = 1', 'UKE_VENDOR_BUTTONS             = 0')
+          if 'PlatformPeiLibNull.inf' not in ds:
+              ds = ds.replace(
+                  '[LibraryClasses]\n',
+                  '[LibraryClasses]\n  PlatformPeiLib|SiliciumNullPkg/Library/PlatformPeiLibNull/PlatformPeiLibNull.inf\n',
+                  1,
+              )
+          dsc.write_text(ds)
+          print('Patched uke.dsc -> UKE_VENDOR_BUTTONS=0 + PlatformPeiLibNull')
+
+          raw = Path('uefi-uke/Platforms/Xiaomi/ukePkg/Include/RAW.inc')
+          rs = raw.read_text()
+          if '!if $(UKE_VENDOR_HW) == 1' not in rs:
+              target = '  FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {\n    SECTION UI = "SecParti.cfg"\n    SECTION RAW = Binaries/uke/RawFiles/SecParti.cfg\n  }'
+              assert target in rs, 'SecParti.cfg block not found in RAW.inc'
+              raw.write_text(rs.replace(target, '!if $(UKE_VENDOR_HW) == 1\n' + target + '\n!endif', 1))
+              print('Patched RAW.inc -> gated SecParti.cfg on UKE_VENDOR_HW == 1')
+          PY
+
+      - name: Install EDK II build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm nasm acpica-tools uuid-dev device-tree-compiler mtools build-essential
+
+      - name: Build SILICIUM_UEFI.fd (DEBUG, PcdUkeUsbHandoff=1)
+        working-directory: UniXNU
+        run: |
+          set -euo pipefail
+          ./unixnu defconfig uke-macos_defconfig -D ../UniXNU-uke
+          ./unixnu build firmware --skip-preflight --uefi ../uefi-uke -D ../UniXNU-uke
+          FD=../uefi-uke/Build/ukePkg/DEBUG_CLANGPDB/FV/SILICIUM_UEFI.fd
+          test -f "$FD"
+          # Sanity check: Sec.dll must NOT contain FVLCK (XBL lock call that faults on HyperOS 3/4)
+          SEC=$(find ../uefi-uke/Build/ukePkg/DEBUG_CLANGPDB -name 'Sec.dll' | head -n 1)
+          if [ -n "$SEC" ] && strings "$SEC" | grep -q 'FVLCK'; then
+            echo "::error::Sec.dll still references FVLCK!"
+            exit 1
+          fi
+          mkdir -p ../out-uefi
+          cp "$FD" ../out-uefi/SILICIUM_UEFI.fd
+          sha256sum ../out-uefi/SILICIUM_UEFI.fd | tee ../out-uefi/SILICIUM_UEFI.fd.sha256
+
+      - name: Upload uke-uefi-16k artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-uefi-16k
+          path: |
+            out-uefi/SILICIUM_UEFI.fd
+            out-uefi/SILICIUM_UEFI.fd.sha256
+          retention-days: 14
+
+  build-postinstall-tools:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Build arm64e uke-rotationsync, uke-sep-tool, and uke-vmm
+        working-directory: UniXNU-uke
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          mkdir -p ../out-tools
+          xcrun clang -target arm64e-apple-macos15.0 -isysroot "$SDK" -O2 -fobjc-arc \
+            -framework Foundation -framework IOKit -framework CoreGraphics \
+            tools/rotationsync/uke-rotationsync.m -o ../out-tools/uke-rotationsync
+          codesign --force --sign - --pagesize 4096 ../out-tools/uke-rotationsync
+          cp tools/rotationsync/com.uke.rotationsync.plist tools/rotationsync/install.sh ../out-tools/
+
+          xcrun clang -target arm64e-apple-macos15.0 -isysroot "$SDK" -O2 -Wall -Wextra \
+            -Ipackage/minimal-applesep -framework IOKit -framework CoreFoundation \
+            tools/sep/uke_sep_tool.c -o ../out-tools/uke-sep-tool
+          codesign --force --sign - --pagesize 4096 ../out-tools/uke-sep-tool
+          cp tools/sep/com.uke.sep-sync.plist ../out-tools/
+
+          xcrun clang -target arm64e-apple-macos15.0 -isysroot "$SDK" -O2 -Wall -Wextra -pthread \
+            -framework IOKit -framework CoreFoundation -Ipackage \
+            tools/gunyah/uke-vmm.c -o ../out-tools/uke-vmm
+          codesign --force --sign - --pagesize 4096 ../out-tools/uke-vmm
+
+          shasum -a 256 ../out-tools/uke-* | tee ../out-tools/SHA256SUMS.txt
+
+      - name: Upload uke-postinstall-tools artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-postinstall-tools
+          path: out-tools/
+          retention-days: 14
