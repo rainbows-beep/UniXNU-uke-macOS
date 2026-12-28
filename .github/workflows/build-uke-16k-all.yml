@@ -78,6 +78,12 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      export_firmware:
+        description: 'Export cached HyperOS 4.0.5.0 firmware blobs as artifact (ubuntu-latest, ~15s)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
 
 permissions:
   contents: read
@@ -92,13 +98,38 @@ env:
 
 jobs:
   prepare-firmware:
-    if: inputs.run_kernel != 'false'
+    if: inputs.run_kernel != 'false' || inputs.export_firmware == 'true'
     uses: ./.github/workflows/fetch-xiaomi-firmware.yml
     with:
       rom: cn
       rom_url: ${{ inputs.rom_url || 'https://cdnorg.d.miui.com/OS4.0.5.0.XOZCNXM/uke-ota_full-OS4.0.5.0.XOZCNXM-user-17.0-47f71185a5.zip' }}
       checkout_path: UniXNU-uke
       cache_key: os4050-v1
+
+  export-firmware:
+    if: inputs.export_firmware == 'true'
+    needs: prepare-firmware
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restore HyperOS 4.0.5.0 firmware cache
+        uses: actions/cache/restore@v4
+        with:
+          path: firmware-4050
+          key: uke-xiaomi-firmware-UniXNU-uke-${{ env.FW_CACHE_KEY }}
+          restore-keys: uke-xiaomi-firmware-UniXNU-uke-
+      - name: Verify firmware blobs
+        run: |
+          find firmware-4050 -type f | sort
+          test -f firmware-4050/uke-gpu/gen71100_sqe.fw
+          test -f firmware-4050/uke-gpu/gen71100_gmu.bin
+          test -f firmware-4050/uke-gpu/gen71100_zap.mbn
+      - name: Upload uke-firmware-4050 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-firmware-4050
+          path: firmware-4050/
+          retention-days: 7
 
   build-kernel-16k:
     if: inputs.run_kernel != 'false'
