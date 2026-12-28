@@ -142,14 +142,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Fetch pinned Mesa 85fda3b3 and pack clean tarball
+      - name: Fetch pinned Mesa 85fda3b3 and pack slim Freedreno-complete tarball (<=12 MB)
         run: |
           set -euo pipefail
           git init -q mesa
           git -C mesa remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
           git -C mesa fetch -q --depth 1 origin 85fda3b36405bcaea8bffc64aa4f2651dc90770d
           git -C mesa checkout -q --detach 85fda3b36405bcaea8bffc64aa4f2651dc90770d
-          tar --exclude=.git -cJf mesa-85fda3b3.tar.xz -C mesa .
+          rm -rf mesa/.git mesa/docs mesa/.gitlab-ci mesa/.ci-farms mesa/android
+          for d in amd intel nouveau panfrost asahi imagination broadcom etnaviv lima microsoft virtio gfxstream kosmickrisp pvr egl glx gbm gallium/drivers gallium/frontends gallium/targets gallium/winsys gallium/auxiliary; do
+            if [ -d "mesa/src/$d" ]; then
+              find "mesa/src/$d" -type f ! -name 'meson.build' ! -name 'meson.options' -delete
+            fi
+          done
+          if [ -d "mesa/src/mesa" ]; then
+            find "mesa/src/mesa" -type f ! -name 'meson.build' ! -name 'meson.options' ! -name 'formats*' -delete
+          fi
+          tar -cJf mesa-85fda3b3.tar.xz -C mesa .
           ls -lh mesa-85fda3b3.tar.xz
       - name: Upload uke-mesa-pin artifact
         uses: actions/upload-artifact@v4
