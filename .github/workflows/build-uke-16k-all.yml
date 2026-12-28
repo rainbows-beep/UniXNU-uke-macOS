@@ -84,6 +84,12 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      export_mesa:
+        description: 'Export pinned Mesa 85fda3b3 source tarball as artifact (ubuntu-latest, ~20s)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
 
 permissions:
   contents: read
@@ -129,6 +135,27 @@ jobs:
         with:
           name: uke-firmware-4050
           path: UniXNU-uke/.cache/firmware/
+          retention-days: 7
+
+  export-mesa:
+    if: inputs.export_mesa == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Fetch pinned Mesa 85fda3b3 and pack clean tarball
+        run: |
+          set -euo pipefail
+          git init -q mesa
+          git -C mesa remote add origin https://gitlab.freedesktop.org/mesa/mesa.git
+          git -C mesa fetch -q --depth 1 origin 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          git -C mesa checkout -q --detach 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+          tar --exclude=.git -cJf mesa-85fda3b3.tar.xz -C mesa .
+          ls -lh mesa-85fda3b3.tar.xz
+      - name: Upload uke-mesa-pin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-mesa-pin
+          path: mesa-85fda3b3.tar.xz
           retention-days: 7
 
   build-kernel-16k:
