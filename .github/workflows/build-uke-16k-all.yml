@@ -38,13 +38,13 @@ on:
           - 'true'
           - 'false'
       macos_runner:
-        description: 'GitHub macOS runner label (macos-15-intel has prebuilt Homebrew bottles & no arm64 queue)'
+        description: 'GitHub macOS runner label (macos-26-intel acquires fastest; uses prebuilt binaries without Intel Homebrew builds)'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-26-intel'
         type: choice
         options:
-          - macos-15-intel
           - macos-26-intel
+          - macos-15-intel
           - macos-15
           - macos-26
           - macos-latest
@@ -86,6 +86,8 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ENV_HINTS: 1
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+  HOMEBREW_NO_INSTALL_UPGRADE: 1
   FW_CACHE_KEY: os4050-v1
 
 jobs:
@@ -101,7 +103,7 @@ jobs:
   build-kernel-16k:
     if: inputs.run_kernel != 'false'
     needs: prepare-firmware
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 180
     steps:
       - name: Check out device repository
@@ -155,27 +157,57 @@ jobs:
             cp -R UniXNU-uke/.cache/firmware/uke-gpu UniXNU/.cache/firmware/uke-gpu
           fi
 
-      - name: Install host tools
+      - name: Install host tools (prebuilt llvm-tools, no heavy Homebrew builds)
         run: |
-          for attempt in 1 2 3; do
-            if brew install cmake ninja unifdef llvm mtools dtc; then break; fi
-            brew update --quiet || true
-            sleep $((attempt * 10))
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup component add llvm-tools
+          HOST_TRIPLE=$(rustc -vV | awk '/^host:/{print $2}')
+          LLVM_TOOLS_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin"
+          ls -la "$LLVM_TOOLS_BIN"
+          for tool in llvm-objcopy llvm-nm llvm-ar; do
+            test -x "$LLVM_TOOLS_BIN/$tool"
           done
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          echo "$LLVM_TOOLS_BIN" >> "$GITHUB_PATH"
+          BREW_LLVM_BIN="$(brew --prefix)/opt/llvm/bin"
+          mkdir -p "$BREW_LLVM_BIN"
+          for f in "$LLVM_TOOLS_BIN"/llvm-*; do
+            ln -sf "$f" "$BREW_LLVM_BIN/$(basename "$f")"
+          done
+          if ! command -v ninja >/dev/null 2>&1; then
+            curl -fsSL https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip -o /tmp/ninja.zip
+            unzip -qo /tmp/ninja.zip -d "$HOME/.local/bin"
+            chmod +x "$HOME/.local/bin/ninja"
+          fi
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          if ! command -v unifdef >/dev/null 2>&1; then
+            brew install unifdef
+          fi
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$LLVM_TOOLS_BIN:$HOME/.local/bin:$PATH"
+          command -v cmake ninja unifdef llvm-objcopy llvm-nm llvm-ar xcodebuild clang
 
-      - name: Tolerate newer clang warning names in archive recipes
+      - name: Tolerate newer clang warning names and PATH llvm-objcopy in archive recipes
         run: |
           python3 - <<'PY'
           import pathlib
           targets = [
               'UniXNU/scripts/build-arm-driver.py',
+              'UniXNU/scripts/build-adreno740-accelerator.py',
               'UniXNU-uke/scripts/build-native-legacy-display.py',
               'UniXNU-uke/scripts/build-macos27-legacy-display.py',
               'UniXNU-uke/scripts/build-native-adreno-kits.py',
               'UniXNU-uke/scripts/build-adreno740-accelerator.py',
           ]
+          brew_llvm = "llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'"
+          path_llvm = "llvm = (Path(__import__('shutil').which('llvm-objcopy')).parent if __import__('shutil').which('llvm-objcopy') else Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin')"
           for name in targets:
               p = pathlib.Path(name)
               if not p.is_file():
@@ -192,6 +224,9 @@ jobs:
                   if a in s:
                       s = s.replace(a, a + ", '-Wno-unknown-warning-option'", 1)
                       changed = True
+              if brew_llvm in s:
+                  s = s.replace(brew_llvm, path_llvm)
+                  changed = True
               if changed:
                   p.write_text(s)
           PY
@@ -267,7 +302,7 @@ jobs:
 
   build-nativemetal-v2-addon:
     if: inputs.run_addon != 'false'
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
       - name: Check out device repository
@@ -330,25 +365,50 @@ jobs:
           git -C mesa fetch -q --depth 1 origin "$m_sha"
           git -C mesa checkout -q --detach "$m_sha"
 
-      - name: Install build dependencies
+      - name: Install build dependencies (prebuilt glslang + llvm-tools + fast bison)
         run: |
-          for attempt in 1 2 3; do
-            if brew install llvm ninja bison flex glslang; then break; fi
-            brew update --quiet || true
-            sleep $((attempt * 10))
-          done
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup component add rust-src llvm-tools
+          HOST_TRIPLE=$(rustc -vV | awk '/^host:/{print $2}')
+          LLVM_TOOLS_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST_TRIPLE}/bin"
+          test -x "$LLVM_TOOLS_BIN/llvm-objcopy"
+          echo "$LLVM_TOOLS_BIN" >> "$GITHUB_PATH"
+
+          curl -fsSL https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz \
+            -o /tmp/glslang.tar.gz
+          mkdir -p /tmp/glslang
+          tar -xzf /tmp/glslang.tar.gz -C /tmp/glslang
+          cp /tmp/glslang/bin/glslangValidator "$HOME/.local/bin/glslangValidator"
+          chmod +x "$HOME/.local/bin/glslangValidator"
+          "$HOME/.local/bin/glslangValidator" --version
+
+          if ! command -v ninja >/dev/null 2>&1; then
+            curl -fsSL https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-mac.zip -o /tmp/ninja.zip
+            unzip -qo /tmp/ninja.zip -d "$HOME/.local/bin"
+            chmod +x "$HOME/.local/bin/ninja"
+          fi
+
+          if ! bison --version 2>/dev/null | head -n1 | grep -Eq ' 3\.'; then
+            curl -fsSL https://ftp.gnu.org/gnu/bison/bison-3.8.2.tar.xz -o /tmp/bison.tar.xz \
+              || curl -fsSL https://mirrors.kernel.org/gnu/bison/bison-3.8.2.tar.xz -o /tmp/bison.tar.xz
+            tar -xJf /tmp/bison.tar.xz -C /tmp
+            (cd /tmp/bison-3.8.2 && ./configure --prefix="$HOME/.local/bison" --disable-nls >/dev/null \
+              && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+            echo "$HOME/.local/bison/bin" >> "$GITHUB_PATH"
+            "$HOME/.local/bison/bin/bison" --version
+          fi
+
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           python3 -m venv .venv-nmv2
           .venv-nmv2/bin/pip install --quiet --upgrade pip meson mako pyyaml packaging setuptools
           echo "$PWD/.venv-nmv2/bin" >> "$GITHUB_PATH"
-          if ! command -v rustup >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rust-src
-            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          else
-            rustup component add rust-src
-          fi
+          command -v flex ninja
 
       - name: Cache Cargo crates
         uses: actions/cache@v4
@@ -451,7 +511,7 @@ jobs:
 
   build-data-seed-192g:
     if: inputs.run_dataseed != 'false'
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 60
     steps:
       - name: Check out device repository
@@ -484,8 +544,15 @@ jobs:
           git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
           git -C UniXNU-sm7675-common checkout -q "$sha"
 
-      - name: Install ipsw & openssl
-        run: brew install openssl@3 blacktop/tap/ipsw
+      - name: Install prebuilt ipsw CLI (no Homebrew build)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" ipsw
+          chmod +x "$HOME/.local/bin/ipsw"
+          "$HOME/.local/bin/ipsw" version
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Fetch OS DMG and generate 192 GiB APFS Data seed
         working-directory: UniXNU
@@ -634,7 +701,7 @@ jobs:
 
   build-postinstall-tools:
     if: inputs.run_tools == 'true'
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
     timeout-minutes: 20
     steps:
       - name: Check out device repository
