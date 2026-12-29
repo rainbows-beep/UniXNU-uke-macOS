@@ -683,6 +683,19 @@ jobs:
           ref: uke
           path: uefi-uke
 
+      - name: Check out TongHuaQWQ/DarwinBoot (r16-uke, full 7.19 GiB outside-memory adoption)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/DarwinBoot
+          ref: r16-uke
+          path: DarwinBoot-r16
+
+      - name: Replace UniXNU/drivers/DarwinBoot with r16-uke checkout
+        run: |
+          rm -rf UniXNU/drivers/DarwinBoot
+          mv DarwinBoot-r16 UniXNU/drivers/DarwinBoot
+          git -C UniXNU/drivers/DarwinBoot log -1 --oneline
+
       - name: Check out SM7675 SoC layer
         run: |
           set -euo pipefail
@@ -705,12 +718,15 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # 1. DarwinBoot 32 MiB block alignment for native 16 KiB XNU
+          # 1. DarwinBoot 32 MiB block alignment for native 16 KiB XNU (handles both old and r16-uke spacing)
+          import re
           db = Path('UniXNU/drivers/DarwinBoot/DarwinBootPkg/Driver/DarwinBoot.c')
           s = db.read_text()
-          if 'SIZE_2MB' in s:
-              db.write_text(s.replace('#define BLOCK_SIZE   SIZE_2MB', '#define BLOCK_SIZE   SIZE_32MB', 1))
-              print('Patched DarwinBoot.c -> BLOCK_SIZE SIZE_32MB')
+          s2, n = re.subn(r'(#define\s+BLOCK_SIZE\s+)SIZE_2MB', r'\1SIZE_32MB', s, count=1)
+          assert n == 1 and 'SIZE_32MB' in s2, 'Failed to patch BLOCK_SIZE -> SIZE_32MB in DarwinBoot.c'
+          assert 'darwinboot-memory-outside' in s2, 'Expected r16-uke DarwinBoot with darwinboot-memory-outside!'
+          db.write_text(s2)
+          print('Patched r16-uke DarwinBoot.c -> BLOCK_SIZE SIZE_32MB (with 7.19 GiB outside-memory adoption)')
 
           # 2. uefi-uke HyperOS 3/4 XBL fix (TongHuaQWQ/uefi-uke#7)
           dsc = Path('uefi-uke/Platforms/Xiaomi/ukePkg/uke.dsc')
@@ -753,6 +769,13 @@ jobs:
             echo "::error::Sec.dll still references FVLCK!"
             exit 1
           fi
+          # Sanity check: DarwinBoot.dll MUST contain darwinboot-memory-outside (r16-uke 7.19 GiB RAM)
+          DB_DLL=$(find ../uefi-uke/Build/ukePkg/DEBUG_CLANGPDB -name 'DarwinBoot.dll' | head -n 1)
+          if [ -z "$DB_DLL" ] || ! strings "$DB_DLL" | grep -q 'darwinboot-memory-outside'; then
+            echo "::error::DarwinBoot.dll missing darwinboot-memory-outside!"
+            exit 1
+          fi
+          echo "Verified: Sec.dll has no FVLCK; DarwinBoot.dll includes darwinboot-memory-outside ($DB_DLL)"
           mkdir -p ../out-uefi
           cp "$FD" ../out-uefi/SILICIUM_UEFI.fd
           sha256sum ../out-uefi/SILICIUM_UEFI.fd | tee ../out-uefi/SILICIUM_UEFI.fd.sha256
