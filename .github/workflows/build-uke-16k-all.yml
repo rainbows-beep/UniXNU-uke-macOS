@@ -78,6 +78,12 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      run_userspace:
+        description: 'Build macOS 27.3 Wi-Fi supplicant, Bluetooth userland (bluetoothd/BlueTool/Type0), and Audio HAL'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
       export_firmware:
         description: 'Export cached HyperOS 4.0.5.0 firmware blobs as artifact (ubuntu-latest, ~15s)'
         required: false
@@ -829,4 +835,201 @@ jobs:
         with:
           name: uke-postinstall-tools
           path: out-tools/
+          retention-days: 14
+
+  build-runtime-userspace:
+    if: inputs.run_userspace == 'true'
+    runs-on: ${{ inputs.macos_runner || 'macos-26-intel' }}
+    timeout-minutes: 45
+    steps:
+      - name: Check out device repository
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU-uke
+
+      - name: Check out TongHuaQWQ/UniXNU (macos)
+        uses: actions/checkout@v4
+        with:
+          repository: TongHuaQWQ/UniXNU
+          ref: macos
+          path: UniXNU
+
+      - name: Check out Allenwdk/UniXNU-uke (for ShengAudio HAL plug-in)
+        uses: actions/checkout@v4
+        with:
+          repository: Allenwdk/UniXNU-uke
+          path: Allenwdk-uke
+
+      - name: Check out SM7675 SoC layer
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > /tmp/sm7675.txt
+          import tomllib
+          d = tomllib.load(open('UniXNU-uke/feeds.toml', 'rb'))
+          s = next(x for x in d['source'] if x['name'] == 'sm7675')
+          print(s['git'])
+          print(s['commit'])
+          PY
+          url=$(sed -n 1p /tmp/sm7675.txt)
+          sha=$(sed -n 2p /tmp/sm7675.txt)
+          git init -q UniXNU-sm7675-common
+          git -C UniXNU-sm7675-common remote add origin "$url"
+          git -C UniXNU-sm7675-common fetch -q --depth 1 origin "$sha" || git -C UniXNU-sm7675-common fetch -q origin
+          git -C UniXNU-sm7675-common checkout -q "$sha"
+
+      - name: Install prebuilt ipsw CLI
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" ipsw
+          chmod +x "$HOME/.local/bin/ipsw"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build & sign Wi-Fi native wpa_supplicant (macos27)
+        run: |
+          set -euo pipefail
+          python3 UniXNU-uke/drivers/Ath12kWifi/tools/fetch-sources.py
+          python3 UniXNU-uke/drivers/Ath12kWifi/tools/build-supplicant.py --target macos
+          mkdir -p out-userspace/bin out-userspace/etc/wifi out-userspace/Library/LaunchDaemons
+          cp UniXNU-uke/drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant out-userspace/bin/unixnu-wpa_supplicant
+          chmod 0755 out-userspace/bin/unixnu-wpa_supplicant
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.wifi.supplicant out-userspace/bin/unixnu-wpa_supplicant
+          codesign --verify --strict out-userspace/bin/unixnu-wpa_supplicant
+          printf '# Networks arrive from the native Wi-Fi control channel.\nap_scan=1\n' > out-userspace/etc/wifi/wpa_supplicant.conf
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          job = {
+              "Label": "org.unixnu.wifi.supplicant",
+              "ProgramArguments": [
+                  "/private/var/ngpu/bin/unixnu-wpa_supplicant",
+                  "-Dsheng", "-ien0",
+                  "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf",
+                  "-q", "-s",
+              ],
+              "RunAtLoad": True,
+              "KeepAlive": True,
+              "ThrottleInterval": 3,
+              "UserName": "root",
+              "Umask": 0o77,
+              "ProcessType": "Interactive",
+          }
+          Path("out-userspace/Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
+          PY
+
+      - name: Build & sign macOS 27.3 Bluetooth userland (BlueTool, bluetoothd, QcaBTType0.dylib)
+        run: |
+          set -euo pipefail
+          (cd UniXNU && ./unixnu ipsw fetch OS -D ../UniXNU-uke | tee /tmp/os-member.txt)
+          python3 - <<'PY'
+          import json, os, plistlib, shutil, subprocess, sys
+          from pathlib import Path
+          sys.path.insert(0, str(Path("UniXNU/scripts").resolve()))
+          from unixnu.ipsw import decrypt_aea
+
+          raw_path = Path("/tmp/os-member.txt").read_text().strip().splitlines()[-1].strip()
+          os_path = Path(raw_path)
+          if not os_path.is_absolute():
+              os_path = (Path("UniXNU") / os_path).resolve()
+          if os_path.suffix == ".aea":
+              plain = Path(decrypt_aea(os_path)).resolve()
+              os_path.unlink(missing_ok=True)
+              os_path = plain
+          print("Using decrypted OS DMG:", os_path)
+
+          mnt = Path("/tmp/os-bt-mnt")
+          mnt.mkdir(parents=True, exist_ok=True)
+          attached = plistlib.loads(subprocess.check_output([
+              "hdiutil", "attach", "-readonly", "-nobrowse",
+              "-mountpoint", str(mnt), "-plist", str(os_path),
+          ]))
+          device = attached["system-entities"][0]["dev-entry"]
+          mounts = [Path(e["mount-point"]) for e in attached["system-entities"]
+                    if e.get("mount-point") and (Path(e["mount-point"]) / "usr/sbin/bluetoothd").is_file()]
+          try:
+              assert len(mounts) >= 1, f"usr/sbin/bluetoothd not found in mounted OS entities: {attached['system-entities']}"
+              btd = mounts[0] / "usr/sbin/bluetoothd"
+              print("Found stock bluetoothd:", btd)
+              subprocess.run([
+                  sys.executable, "UniXNU-uke/drivers/QcaBluetooth/tools/build-userland.py",
+                  "out-bt-work", "--bluetoothd", str(btd), "--os", "macos27",
+              ], check=True)
+          finally:
+              subprocess.run(["hdiutil", "detach", device, "-force"], check=False)
+              os_path.unlink(missing_ok=True)
+
+          out_sbin = Path("out-userspace/sbin")
+          out_lib = Path("out-userspace/lib")
+          out_sbin.mkdir(parents=True, exist_ok=True)
+          out_lib.mkdir(parents=True, exist_ok=True)
+          for src, dst in [
+              (Path("out-bt-work/bin/BlueTool"), out_sbin / "BlueTool"),
+              (Path("out-bt-work/bin/bluetoothd"), out_sbin / "bluetoothd"),
+              (Path("out-bt-work/lib/QcaBTType0.dylib"), out_lib / "QcaBTType0.dylib"),
+          ]:
+              shutil.copyfile(src, dst)
+              dst.chmod(0o755)
+          report = json.loads(Path("out-bt-work/report.json").read_text())
+          marker = dict(
+              native_input_sha256=report["native_input_sha256"],
+              files={name: item["sha256"] for name, item in report["files"].items()},
+          )
+          (out_sbin / "QcaBluetooth.runtime").write_text(json.dumps(marker, sort_keys=True) + "\n")
+          PY
+
+      - name: Build & sign macOS 27.3 ShengAudio HAL plug-in (4x speakers + mic)
+        run: |
+          set -euo pipefail
+          cp UniXNU-uke/package/ShengAudioAbi.h Allenwdk-uke/package/ShengAudioAbi.h
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("Allenwdk-uke/scripts/build-sheng-audio-hal.py")
+          s = p.read_text()
+          old = "ios = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()"
+          new = "ios = '' if macos else subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()"
+          if old in s:
+              p.write_text(s.replace(old, new, 1))
+          PY
+          python3 Allenwdk-uke/scripts/build-sheng-audio-hal.py out-audio arm64e-apple-macos27.0
+          mkdir -p out-userspace/Library/Audio/Plug-Ins/HAL
+          cp -R out-audio/ShengAudio.driver out-userspace/Library/Audio/Plug-Ins/HAL/ShengAudio.driver
+
+      - name: Verify all signatures, collect CDHashes, and archive preserving POSIX permissions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+          root = Path("out-userspace")
+          bins = [
+              root / "bin/unixnu-wpa_supplicant",
+              root / "sbin/BlueTool",
+              root / "sbin/bluetoothd",
+              root / "lib/QcaBTType0.dylib",
+              root / "Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio",
+          ]
+          out = {}
+          for b in bins:
+              assert b.is_file(), f"Missing binary: {b}"
+              subprocess.run(["codesign", "--verify", "--strict", str(b)], check=True)
+              detail = subprocess.run(["codesign", "--display", "--verbose=4", str(b)],
+                                      check=True, capture_output=True, text=True).stderr
+              m = re.search(r"^CDHash=([0-9a-f]{40})$", detail, re.M)
+              assert m, f"No CDHash for {b}"
+              out[str(b.relative_to(root))] = m[1]
+              print(f"VERIFIED {b.relative_to(root)} -> CDHash={m[1]}")
+          result = {"files": out, "cdhashes": sorted(set(out.values()))}
+          Path("out-userspace-pkg").mkdir(exist_ok=True)
+          Path("out-userspace-pkg/cdhashes.json").write_text(json.dumps(result, indent=2) + "\n")
+          PY
+          tar -czf out-userspace-pkg/runtime-userspace-macos27.tar.gz -C out-userspace .
+          shasum -a 256 out-userspace-pkg/runtime-userspace-macos27.tar.gz | tee out-userspace-pkg/SHA256SUMS.txt
+          tar -tzvf out-userspace-pkg/runtime-userspace-macos27.tar.gz
+
+      - name: Upload uke-runtime-userspace artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: uke-runtime-userspace
+          path: out-userspace-pkg/
           retention-days: 14
