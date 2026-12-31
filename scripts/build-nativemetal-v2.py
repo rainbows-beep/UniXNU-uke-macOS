@@ -228,12 +228,11 @@ def main() -> None:
         '-framework', 'IOKit', *iogpu, '-o', executable,
     )
 
-    # 6. Rewrite Rust PAC indirect calls + strip + ad-hoc sign
+    # 6. Rewrite Rust PAC indirect calls + strip
     run(sys.executable, pac_py, executable, linkmap, archive.name)
     run(strip, '-x', executable)
-    run('codesign', '--force', '--sign', '-', '--identifier', IDENTIFIER, str(executable))
 
-    # 7. Bundle metadata
+    # 7. Bundle metadata (written before codesign so Info.plist & gpu-build.json are sealed)
     pin = json.loads((source / 'manifests/mesa_pin.json').read_text(encoding='utf-8'))
     (contents / 'Info.plist').write_bytes(plistlib.dumps({
         'CFBundleIdentifier': IDENTIFIER,
@@ -253,6 +252,8 @@ def main() -> None:
         'rust_toolchain': read('rustc', '--version'),
     }
     (res_dir / 'gpu-build.json').write_text(json.dumps(identity, indent=2) + '\n', encoding='utf-8')
+    # Strict 4 KiB CodeDirectory page size for UniXNU trustcache compatibility
+    run('codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', IDENTIFIER, str(executable))
     digest = hashlib.sha256(executable.read_bytes()).hexdigest()
     (output / f'{BUNDLE}.sha256').write_text(f'{digest}  {BUNDLE}.bundle/Contents/MacOS/{BUNDLE}\n', encoding='utf-8')
     print(f'\n[OK] Built {executable} ({executable.stat().st_size} B) sha256={digest}', flush=True)
