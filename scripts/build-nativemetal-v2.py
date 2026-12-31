@@ -60,6 +60,19 @@ def find_tool(name: str, fallback: str | None = None) -> str:
     raise SystemExit(f'Missing required tool: {name}')
 
 
+def ensure_sparse_spill(mesa: Path) -> str:
+    """Apply the board's Mesa change once, including for local and combined builds."""
+    patch = Path(__file__).resolve().parents[1] / 'patches/mesa/0001-ir3-spill-sparse-next-use-distance.patch'
+    cmd = ['git', '-C', str(mesa), 'apply']
+    if not subprocess.run([*cmd, '--reverse', '--check', str(patch)], capture_output=True).returncode:
+        print('Mesa sparse next-use patch already present', flush=True)
+    else:
+        run(*cmd, '--check', patch)
+        run(*cmd, patch)
+        run(*cmd, '--reverse', '--check', patch)
+    return hashlib.sha256((mesa / 'src/freedreno/ir3/ir3_spill.c').read_bytes()).hexdigest()
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description='Build NativeAdrenoMetalV2.bundle on macOS')
     ap.add_argument('--source', required=True, type=Path, help='NativeMetal checkout directory')
@@ -90,6 +103,7 @@ def main() -> None:
     meson = find_tool('meson')
     ninja = find_tool('ninja')
 
+    spill_hash = ensure_sparse_spill(mesa_src)
     # 1. Ensure ir3_sched_set_tight_sy_cap hook is present in pinned Mesa
     sched_c = mesa_src / 'src/freedreno/ir3/ir3_sched.c'
     sc = sched_c.read_text(encoding='utf-8')
@@ -233,6 +247,7 @@ def main() -> None:
     identity = {
         'native_metal_commit': read('git', '-C', source, 'rev-parse', 'HEAD'),
         'mesa_commit': pin['mesa_commit'],
+        'ir3_spill_sha256': spill_hash,
         'chip_id': '0x43030b00',
         'target': TARGET_TRIPLE,
         'rust_toolchain': read('rustc', '--version'),
