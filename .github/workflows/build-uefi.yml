@@ -5,6 +5,9 @@ name: build-uke-uefi
 # for direct paired-slot OTA consumption by UniXNU-Updater.
 
 on:
+  push:
+    branches:
+      - feat/upstream-uefi-and-authstore
   workflow_call:
     inputs:
       uefi_repo:
