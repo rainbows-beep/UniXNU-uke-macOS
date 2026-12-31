@@ -118,8 +118,18 @@ void dmaSync(void *,const struct qbt_dma_buffer *buffer,size_t bytes,bool device
     }
     barrier();
 }
-uint32_t srd(void *,uint32_t reg){return bt.smmu.va[reg/4];}
-void swr(void *,uint32_t reg,uint32_t value){bt.smmu.va[reg/4]=value;barrier();}
+uint32_t srd(void *,uint32_t reg){
+    uint32_t v;
+    volatile uint32_t *p = bt.smmu.va + (reg / 4);
+    /* Force a plain non-writeback LDR (ESR_EL2.ISV=1) so Qualcomm QHEE/Gunyah can emulate apps_smmu traps. */
+    __asm__ volatile("ldr %w0, [%1]" : "=r"(v) : "r"(p) : "memory");
+    return v;
+}
+void swr(void *,uint32_t reg,uint32_t value){
+    volatile uint32_t *p = bt.smmu.va + (reg / 4);
+    __asm__ volatile("str %w0, [%1]" :: "r"(value), "r"(p) : "memory");
+    barrier();
+}
 void irqMask(void *,bool masked) {
     if(bt.serial_irq)(void)armcpu_spi_mask(616u,masked);
 }

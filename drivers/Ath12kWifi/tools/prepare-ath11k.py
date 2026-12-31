@@ -933,6 +933,47 @@ static void ath11k_mac_trace_ht_he_bandwidth(struct ath11k *ar)
     return (hashlib.sha256(path.read_bytes()).hexdigest(), hashlib.sha256(wmi.read_bytes()).hexdigest())
 
 
+def patch_regd_11d_timeout(output: Path):
+    """Avoid 20s 11d scan completion stall in ath11k_regd_update_chan_list_work on uke WCN6750.
+
+    WCN6750 with CN regdb_xiaomi.bin never sends a 11d scan-complete event after dev_open,
+    causing lx_pump() to stall for 20s during reconnects. Clear state_11d immediately and cap
+    the hw-scan wait to 3 * HZ.
+    """
+    path = output / 'reg.c'
+    text = path.read_text()
+    old = """		if (ar->state_11d != ATH11K_11D_IDLE) {
+			left = wait_for_completion_timeout(&ar->completed_11d_scan,
+							   ATH11K_SCAN_TIMEOUT_HZ);
+			if (!left) {
+				ath11k_dbg(ar->ab, ATH11K_DBG_REG,
+					   "failed to receive 11d scan complete: timed out\\n");
+				ar->state_11d = ATH11K_11D_IDLE;
+			}
+
+			ath11k_dbg(ar->ab, ATH11K_DBG_REG,
+				   "reg 11d scan wait left time %d\\n", left);
+		}
+
+		if ((ar->scan.state == ATH11K_SCAN_STARTING ||
+		     ar->scan.state == ATH11K_SCAN_RUNNING)) {
+			left = wait_for_completion_timeout(&ar->scan.completed,
+							   ATH11K_SCAN_TIMEOUT_HZ);"""
+    new = """		if (ar->state_11d != ATH11K_11D_IDLE) {
+			/* uke WCN6750 CN regdb_xiaomi.bin does not emit 11d complete; avoid 20s stall. */
+			ar->state_11d = ATH11K_11D_IDLE;
+		}
+
+		if ((ar->scan.state == ATH11K_SCAN_STARTING ||
+		     ar->scan.state == ATH11K_SCAN_RUNNING)) {
+			left = wait_for_completion_timeout(&ar->scan.completed,
+							   3 * HZ);"""
+    if text.count(old) != 1:
+        raise SystemExit('ath11k regd 11d timeout patch: anchor not unique')
+    path.write_text(text.replace(old, new, 1))
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def main():
     lock = json.loads((ROOT / 'tools/source-lock.json').read_text())['linux']
     linux = ROOT / 'deps/linux'
@@ -973,12 +1014,13 @@ def main():
     refill_rx_hash, refill_wmi_hash = patch_rxdma_buf_trace(output)
     shadow_hal_hash, shadow_rx_hash = patch_shadow_slot_trace(output)
     rdp_dump_hash = patch_rdp_dump(output)
+    regd_11d_hash = patch_regd_11d_timeout(output)
     replenish_hash = None             # patch_rxbuf_poll_replenish
     mon_rx_hash = mon_dp_hash = None  # patch_mon_timer_replenish
     # Every patch that touches the same file must be applied before the hash is
     # recorded, so publish the final bytes of each patched source as well.
     patched = {}
-    for name in ('ce.c', 'core.c', 'dp.c', 'dp_rx.c', 'dp_tx.c', 'mac.c', 'pcic.c', 'qmi.c', 'wmi.c'):
+    for name in ('ce.c', 'core.c', 'dp.c', 'dp_rx.c', 'dp_tx.c', 'mac.c', 'pcic.c', 'qmi.c', 'reg.c', 'wmi.c'):
         p = output / name
         if p.exists():
             patched[name] = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -1008,6 +1050,7 @@ def main():
         'shadow_slot_trace_hal_sha256': shadow_hal_hash,
         'shadow_slot_trace_dp_rx_sha256': shadow_rx_hash,
         'rdp_dump_wmi_sha256': rdp_dump_hash,
+        'regd_11d_reg_sha256': regd_11d_hash,
         'rxbuf_poll_replenish_dp_rx_sha256': replenish_hash or '',
         'mon_timer_replenish_dp_rx_sha256': mon_rx_hash or '',
         'mon_timer_replenish_dp_sha256': mon_dp_hash or '',

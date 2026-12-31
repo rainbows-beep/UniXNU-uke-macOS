@@ -6,7 +6,8 @@
 //   4  host-download the firmware, start scanning and process THP frames (needs the generated firmware object)
 // Every stage reports on the diagnostic page; the first failure stops the sequence. Board constants and their sources
 // are in TouchBoard.h. Frame delivery is interrupt driven (the TLMM pin interrupt on GPIO 54 through the TLMM summary
-// SPI) once ArmCpu's armcpu_spi_attach is linked; otherwise the loop polls the frame counter every 10 ms.
+// SPI) using the same shared level interrupt as the keyboard and Bluetooth GPIO handlers.
+// If shared registration is unavailable the loop polls the frame counter every 10 ms.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
@@ -474,7 +475,7 @@ bool configureClock(Session &s, unsigned hz) {
 // 1 rising / 2 falling / 3 both, bit 4 raw status enable, bits 10:8 target, 3 = the application processor), +0xc
 // INTR_STATUS (bit 0; acknowledged by writing 0). All TLMM pin interrupts share the summary SPI 208
 // (uke-live.dts pinctrl@f000000 interrupts = <0 0xd0 4>), INTID 240.
-extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t native_touch_cost[9];
 volatile uint32_t native_touch_doze[4];
@@ -574,13 +575,13 @@ static bool armTouchIrq(Session &s) {
     gTouchPin[0x8 / 4] = cfg;
     gTouchPin[0xc / 4] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
-    if (!armcpu_spi_attach) {
+    if (!armcpu_spi_share) {
         native_touch_irq_stats[0] = 2; native_touch_irq_stats[3] = 0xffff;
-        IOLog("UKE TCH: irq no-attach cfg%08x ctl%08x io%08x st%08x\n",
+        IOLog("UKE TCH: irq no-share cfg%08x ctl%08x io%08x st%08x\n",
               gTouchPin[0x8 / 4], gTouchPin[0], gTouchPin[1], gTouchPin[0xc / 4]);
         return false;
     }
-    const int rc = armcpu_spi_attach(TB_TLMM_INTID, false, touchIrq, nullptr, nullptr, nullptr);
+    const int rc = armcpu_spi_share(TB_TLMM_INTID, touchIrq, nullptr);
     native_touch_irq_stats[3] = (uint32_t)rc;
     if (!rc) {gTouchPin[0x8 / 4] = cfg | 1u; native_touch_irq_stats[0] = 1;}   // enable last
     else native_touch_irq_stats[0] = 2;

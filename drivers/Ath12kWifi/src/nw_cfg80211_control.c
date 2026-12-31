@@ -410,12 +410,14 @@ int nw_cfg80211_begin_attempt(void) {
   if (!owner || !primary) return -ENOTCONN;
   if (!radio_enabled) return -ERFKILL;
   if (observer.before_begin_attempt) observer.before_begin_attempt();
-  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); generation++; snapshot_free(); rtnl_unlock();
+  rtnl_lock(); dev_close(primary); netif_carrier_off(primary); snapshot_free(); rtnl_unlock();
   /* Drain deferred mac80211/ath12k teardown work and RCU callbacks before
-   * reopening the interface so band switches match a clean power cycle. */
+   * bumping generation and reopening so aborted-scan SCAN_DONE events reach
+   * wpa_supplicant instead of being dropped as stale. */
   lx_pump();
   rcu_barrier();
   rtnl_lock();
+  generation++;
   if (!owner || !primary) { rtnl_unlock(); return -ENOTCONN; }
   if (!radio_enabled) { rtnl_unlock(); return -ERFKILL; }
   int result = dev_open(primary, NULL); rtnl_unlock();
