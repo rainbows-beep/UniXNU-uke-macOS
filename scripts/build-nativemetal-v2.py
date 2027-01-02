@@ -72,6 +72,21 @@ def ensure_sparse_spill(mesa: Path) -> str:
         run(*cmd, '--reverse', '--check', patch)
     return hashlib.sha256((mesa / 'src/freedreno/ir3/ir3_spill.c').read_bytes()).hexdigest()
 
+def ensure_a732_patch(source: Path) -> str:
+    """Apply the rebased Adreno 732 v3 specialization patch when building upstream NativeMetal."""
+    patch = Path(__file__).resolve().parents[1] / 'patches/nativemetal/0001-a732-v3-on-ad9c3c7.patch'
+    if not patch.is_file():
+        return ''
+    if 'NM_ADRENO732_CHIP_ID' in (source / 'schema/include/native_metal/resource_contract.h').read_text(encoding='utf-8'):
+        print('NativeMetal A732 v3 support already present', flush=True)
+        return hashlib.sha256(patch.read_bytes()).hexdigest()
+    cmd = ['git', '-C', str(source), 'apply']
+    run(*cmd, '--check', patch)
+    run(*cmd, patch)
+    run(*cmd, '--reverse', '--check', patch)
+    return hashlib.sha256(patch.read_bytes()).hexdigest()
+
+
 
 def main() -> None:
     ap = argparse.ArgumentParser(description='Build NativeAdrenoMetalV2.bundle on macOS')
@@ -104,6 +119,7 @@ def main() -> None:
     ninja = find_tool('ninja')
 
     spill_hash = ensure_sparse_spill(mesa_src)
+    a732_hash = ensure_a732_patch(source)
     # 1. Ensure ir3_sched_set_tight_sy_cap hook is present in pinned Mesa
     sched_c = mesa_src / 'src/freedreno/ir3/ir3_sched.c'
     sc = sched_c.read_text(encoding='utf-8')
@@ -160,8 +176,9 @@ def main() -> None:
     target = ['-target', TARGET_TRIPLE]
     base = [*target, '-isysroot', str(sdk), '-O2', '-fstack-protector-strong']
     local_includes = [
-        '-I', source / 'schema/include', '-I', compiler / 'include', '-I', pm4 / 'include',
-        '-I', pm4 / 'third_party/mesa-registers/generated',
+        '-I', source / 'schema/include', '-I', compiler / 'include', '-I', compiler / 'src',
+        '-I', pm4 / 'include', '-I', pm4 / 'third_party/mesa-registers/generated',
+        '-I', frontend,
     ]
     mesa_includes = []
     for parent, paths in (
@@ -172,6 +189,7 @@ def main() -> None:
         for path in paths:
             mesa_includes.extend(('-isystem', parent / path))
     air_flags = [
+        '-DHAVE_FUNC_ATTRIBUTE_PACKED=1',
         '-DNM_AIR_HAS_MESA=1', '-DNDEBUG', '-DUTIL_ARCH_LITTLE_ENDIAN=1', '-DUTIL_ARCH_BIG_ENDIAN=0',
         '-DHAVE_PTHREAD=1', '-DHAVE_TIMESPEC_GET=1', '-DHAVE_STRUCT_TIMESPEC=1', *mesa_includes,
     ]
@@ -179,7 +197,8 @@ def main() -> None:
     files = [
         *((path, air_flags) for path in sorted((compiler / 'src').glob('*.cpp'))),
         *((path, []) for path in sorted((pm4 / 'src').glob('*.cpp'))),
-        (frontend / f'{BUNDLE}.mm', frontend_flags),
+        *((path, []) for path in sorted(frontend.glob('*.cpp'))),
+        *((path, frontend_flags) for path in sorted(frontend.glob('*.mm'))),
     ]
 
     def compile_source(entry):
@@ -225,7 +244,7 @@ def main() -> None:
         '-Wl,-dead_strip', '-Wl,-fixup_chains', f'-Wl,-map,{linkmap}', '-lobjc', '-lz',
         '-F', sdk / 'System/Library/PrivateFrameworks',
         '-framework', 'Foundation', '-framework', 'Metal', '-framework', 'IOSurface',
-        '-framework', 'IOKit', *iogpu, '-o', executable,
+        '-framework', 'IOKit', '-framework', 'OSLog', *iogpu, '-o', executable,
     )
 
     # 6. Rewrite Rust PAC indirect calls + strip
@@ -247,6 +266,7 @@ def main() -> None:
         'native_metal_commit': read('git', '-C', source, 'rev-parse', 'HEAD'),
         'mesa_commit': pin['mesa_commit'],
         'ir3_spill_sha256': spill_hash,
+        'a732_patch_sha256': a732_hash,
         'chip_id': '0x43030b00',
         'target': TARGET_TRIPLE,
         'rust_toolchain': read('rustc', '--version'),
